@@ -1,6 +1,5 @@
 import streamlit as st
 import feedparser
-import requests
 from bs4 import BeautifulSoup
 from email.utils import parsedate_to_datetime
 from datetime import datetime
@@ -10,6 +9,7 @@ import google.generativeai as genai
 import sqlite3
 import pandas as pd
 import collections
+import cloudscraper # YENİ: Hayalet Modu Kütüphanesi
 
 st.set_page_config(page_title="Cardustry View", page_icon="🏎️", layout="wide")
 
@@ -47,11 +47,12 @@ def favorileri_getir():
 favori_haberler = favorileri_getir()
 favori_linkler = [f['Link'] for f in favori_haberler]
 
-# --- V8 MOTORU VE HABER ÇEKİCİ ---
+# --- V8 MOTORU VE HAYALET GÖRSEL ÇEKİCİ ---
 def hizli_gorsel_cek(link):
     try:
-        headers = {'User-Agent': 'Mozilla/5.0'}
-        res = requests.get(link, headers=headers, timeout=3)
+        # Normal requests yerine cloudscraper kullanıyoruz
+        scraper = cloudscraper.create_scraper(browser={'browser': 'chrome', 'platform': 'windows', 'desktop': True})
+        res = scraper.get(link, timeout=5)
         if res.status_code == 200:
             soup = BeautifulSoup(res.text, 'html.parser')
             og_image = soup.find('meta', property='og:image')
@@ -183,8 +184,9 @@ def haber_karti_olustur(haber, favori_sekmesi_mi=False):
                         
                         if not tam_metin:
                             try:
-                                headers = {'User-Agent': 'Mozilla/5.0'}
-                                res = requests.get(haber['Link'], headers=headers, timeout=5)
+                                # Hayalet Modu: Motor1 vb. siteler için Cloudflare atlatıcı
+                                scraper = cloudscraper.create_scraper(browser={'browser': 'chrome', 'platform': 'windows', 'desktop': True})
+                                res = scraper.get(haber['Link'], timeout=8)
                                 soup = BeautifulSoup(res.text, 'html.parser')
                                 article = soup.find('article') or soup.find('div', class_='postContent')
                                 if article:
@@ -194,7 +196,7 @@ def haber_karti_olustur(haber, favori_sekmesi_mi=False):
                         if tam_metin:
                             st.write(tam_metin)
                         else:
-                            st.error("Site engelledi. Orijinal siteye gidin.")
+                            st.error("Site üst düzey güvenlik duvarı ile engelledi. Orijinal siteye gidin.")
 
                 if col_ai.button("✨ AI ile Özetle", key=f"ai_{haber['Link']}_{sekme_etiketi}"):
                     if not api_key:
@@ -202,7 +204,23 @@ def haber_karti_olustur(haber, favori_sekmesi_mi=False):
                     else:
                         with st.spinner("🤖 Yapay Zeka haberi okuyup özetliyor..."):
                             try:
-                                islenecek_metin = haber['Özet']
+                                # Özet için önce tam metni çekmeyi hayalet mod ile deneyelim
+                                indirilen = trafilatura.fetch_url(haber['Link'])
+                                tam_metin = trafilatura.extract(indirilen) if indirilen else None
+                                
+                                if not tam_metin:
+                                    try:
+                                        scraper = cloudscraper.create_scraper(browser={'browser': 'chrome', 'platform': 'windows', 'desktop': True})
+                                        res = scraper.get(haber['Link'], timeout=8)
+                                        soup = BeautifulSoup(res.text, 'html.parser')
+                                        article = soup.find('article') or soup.find('div', class_='postContent')
+                                        if article:
+                                            tam_metin = "\n\n".join([p.text for p in article.find_all('p') if p.text.strip()])
+                                    except:
+                                        pass
+                                
+                                islenecek_metin = tam_metin if tam_metin else haber['Özet']
+                                
                                 if islenecek_metin and len(islenecek_metin) > 15:
                                     genai.configure(api_key=api_key)
                                     aktif_modeller = [m.name for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
@@ -211,6 +229,9 @@ def haber_karti_olustur(haber, favori_sekmesi_mi=False):
                                         model = genai.GenerativeModel(secilen_model)
                                         prompt = f"Sen profesyonel bir otomotiv editörüsün. Aşağıdaki metni okuyup, en önemli detaylarını en fazla 3 maddelik hap özet haline getir. Emojiler kullan:\n\n{islenecek_metin}"
                                         cevap = model.generate_content(prompt)
+                                        
+                                        if not tam_metin:
+                                            st.warning("Bu site tam metni çok sert koruyor. Elimizdeki özet veri üzerinden analiz yapıldı.")
                                         st.success(f"🤖 Yapay Zeka Özeti:")
                                         st.info(cevap.text)
                                 else:
@@ -257,7 +278,7 @@ with tab3:
     with col_grafik2:
         st.subheader("🔥 Trend Kelimeler (Gündem)")
         tum_basliklar = " ".join([h["Başlık"] for h in tum_haberler]).lower()
-        yasakli = ["ve", "ile", "için", "bir", "bu", "da", "de", "mi", "yeni", "ilk", "en", "çok", "neden", "nasıl", "ne", "hangi", "var"]
+        yasakli = ["ve", "ile", "için", "bir", "bu", "da", "de", "mi", "yeni", "ilk", "en", "çok", "neden", "nasıl", "ne", "hangi", "var", "içerik", "daha"]
         kelimeler = [k for k in tum_basliklar.split() if len(k) > 3 and k not in yasakli]
         en_cok_gecenler = collections.Counter(kelimeler).most_common(10)
         
@@ -295,7 +316,6 @@ with tab4:
         
         if len(yt_feed.entries) > 0:
             cols = st.columns(3)
-            # Video sayısını 6'ya çıkardık (2 satır x 3 sütun)
             for i, entry in enumerate(yt_feed.entries[:6]): 
                 col_index = i % 3
                 with cols[col_index]:
