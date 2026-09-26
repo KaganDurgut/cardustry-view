@@ -31,6 +31,6 @@ Cardustry View, Türkiye'nin ve dünyanın önde gelen otomotiv haber kaynaklar�
 ---
 
 ## 👨‍💻 Geliştirici
-**Kağan** | *Yönetim Bilişim Sistemleri (MIS) Projesi*
+**Kağan** | *Yönetim Bilişim Sistemleri (MIS) Öğrencisi*
 
 *"Veri olmayan kontrol paneli, benzini olmayan Ferrari'ye benzer."*
