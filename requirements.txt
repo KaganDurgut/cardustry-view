@@ -1,8 +1,7 @@
-streamlit
-feedparser
-requests
-beautifulsoup4
-trafilatura
-google-generativeai
-pandas
-cloudscraper
+streamlit>=1.35.0
+httpx>=0.27.0
+feedparser>=6.0.11
+beautifulsoup4>=4.12.0
+trafilatura>=1.8.0
+pandas>=2.2.0
+google-genai>=0.1.1
