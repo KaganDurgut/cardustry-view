@@ -26,7 +26,7 @@ Cardustry View, Türkiye'nin ve dünyanın önde gelen otomotiv haber kaynaklar�
 * **Frontend / UI:** Streamlit
 * **Veri Çekme & İşleme:** Feedparser, BeautifulSoup4, Trafilatura, Requests
 * **Veri Bilimi & Analiz:** Pandas, Collections
-* **Yapay Zeka:** Google Generative AI (Gemini Pro)
+* **Yapay Zeka:** Google Generative AI (Gemini)
 
 ---
 
