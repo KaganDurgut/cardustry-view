@@ -1,339 +1,463 @@
+"""Cardustry View — Streamlit ana giriş noktası.
+
+Çalıştırma:
+    streamlit run cardustry.py
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
 import streamlit as st
-import feedparser
-from bs4 import BeautifulSoup
-from email.utils import parsedate_to_datetime
-from datetime import datetime
-import trafilatura
-import sqlite3
-import pandas as pd
-import collections
-import asyncio
-import httpx
-import json
-from google import genai
-from google.genai import types
+
+from src.ai_service import resolve_gemini_api_key
+from src.analytics import (
+    build_brand_radar_df,
+    build_source_counts_df,
+    build_trending_words_df,
+)
+from src.config import (
+    APP_ICON,
+    APP_SUBTITLE,
+    APP_TITLE,
+    DATE_RANGE_OPTIONS,
+    DEFAULT_PAGE_SIZE,
+    FEED_CACHE_TTL_SECONDS,
+    QUICK_TOPICS,
+)
+from src.db import favorileri_getir, init_db
+from src.feeds import (
+    FeedBatchResult,
+    clear_og_image_cache,
+    load_all_feeds,
+)
+from src.ui.components import (
+    haber_karti,
+    paginate_items,
+    render_brand_footer,
+    render_empty_state,
+    render_kpi_strip,
+    render_pagination_controls,
+    render_source_health,
+)
+from src.ui.styles import inject_custom_styles
+from src.utils import datetime_sort_key, escape_html, tr_lower
 
 # --- SAYFA YAPILANDIRMASI ---
 st.set_page_config(
-    page_title="Cardustry View v2",
-    page_icon="🏎️",
+    page_title=APP_TITLE,
+    page_icon=APP_ICON,
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="auto",
 )
 
-DB_PATH = "cardustry.db"
-DEFAULT_IMAGE = "https://images.unsplash.com/photo-1492144534655-ae79c964c9d7?w=800&q=80"
 
-# --- VERİTABANI YÖNETİMİ (Thread-Safe) ---
-def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        c = conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS favoriler
-                     (link TEXT PRIMARY KEY, kaynak TEXT, baslik TEXT, gorsel TEXT, tarih TEXT, ozet TEXT)''')
-        conn.commit()
+@st.cache_resource
+def _ensure_db_initialized() -> bool:
+    init_db()
+    return True
 
-init_db()
 
-def favori_ekle(haber):
-    try:
-        with sqlite3.connect(DB_PATH) as conn:
-            c = conn.cursor()
-            c.execute("INSERT OR REPLACE INTO favoriler VALUES (?,?,?,?,?,?)", 
-                      (haber['Link'], haber['Kaynak'], haber['Başlık'], haber['Görsel'], haber['Tarih'], haber['Özet']))
-            conn.commit()
-    except Exception as e:
-        st.error(f"Favori eklenirken hata: {e}")
+@st.cache_data(ttl=FEED_CACHE_TTL_SECONDS, show_spinner=False)
+def _verileri_yukle() -> FeedBatchResult:
+    return load_all_feeds()
 
-def favori_cikar(link):
-    with sqlite3.connect(DB_PATH) as conn:
-        c = conn.cursor()
-        c.execute("DELETE FROM favoriler WHERE link=?", (link,))
-        conn.commit()
 
-def favorileri_getir():
-    with sqlite3.connect(DB_PATH) as conn:
-        c = conn.cursor()
-        c.execute("SELECT link, kaynak, baslik, gorsel, tarih, ozet FROM favoriler")
-        rows = c.fetchall()
-        return [{"Link": r[0], "Kaynak": r[1], "Başlık": r[2], "Görsel": r[3], "Tarih": r[4], "Özet": r[5]} for r in rows]
+def _sync_favoriler_state() -> list[dict[str, Any]]:
+    """Favori listesini DB'den okur ve session_state set'iyle eşitler."""
+    favori_haberler = favorileri_getir()
+    st.session_state["favori_linkler"] = {str(f["Link"]) for f in favori_haberler}
+    return favori_haberler
 
-# --- ASENKRON VERİ ÇEKME & GÖRSEL YAKALAMA MOTORU ---
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
-}
 
-async def fetch_og_image(client: httpx.AsyncClient, link: str):
-    try:
-        resp = await client.get(link, headers=HEADERS, timeout=6.0, follow_redirects=True)
-        if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, 'html.parser')
-            og_img = soup.find('meta', property='og:image') or soup.find('meta', attrs={'name': 'twitter:image'})
-            if og_img and og_img.get('content'):
-                return link, og_img['content']
-    except Exception:
-        pass
-    return link, DEFAULT_IMAGE
+def _apply_pending_resets(all_sources: list[str]) -> None:
+    """Widget'lar oluşmadan önce bekleyen filtre sıfırlama veya sekme geçişini uygular."""
+    if st.session_state.pop("pending_filter_reset", False):
+        st.session_state["search_query"] = ""
+        st.session_state["selected_sources"] = all_sources
+        st.session_state["quick_topic"] = "Tümü"
+        st.session_state["date_range"] = "Tümü"
+        st.session_state["sort_order"] = "En Yeni"
+        st.session_state["feed_page"] = 1
 
-async def parse_single_feed(client: httpx.AsyncClient, kaynak_adi: str, rss_url: str, limit: int = 25):
-    try:
-        resp = await client.get(rss_url, headers=HEADERS, timeout=8.0, follow_redirects=True)
-        feed = feedparser.parse(resp.text)
-    except Exception:
-        return []
+    target_nav = st.session_state.pop("pending_nav", None)
+    if target_nav in {"feed", "fav", "analytics"}:
+        st.session_state["active_nav"] = target_nav
 
-    haberler = []
-    resimsiz_linkler = []
 
-    for entry in feed.entries[:limit]:
-        gorsel_url = None
+def _matches_date_range(dt: datetime | None, date_range: str, now_utc: datetime) -> bool:
+    """Seçilen tarih aralığı filtresini UTC-aware datetime ile kontrol eder."""
+    if date_range == "Tümü":
+        return True
+    if dt is None:
+        return False
+    aware = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    if date_range == "Son 24 Saat":
+        return (now_utc - aware) <= timedelta(hours=24)
+    if date_range == "Son 7 Gün":
+        return (now_utc - aware) <= timedelta(days=7)
+    if date_range == "Son 30 Gün":
+        return (now_utc - aware) <= timedelta(days=30)
+    return True
 
-        # Enclosures kontrolü
-        if 'enclosures' in entry:
-            for enc in entry.enclosures:
-                if 'image' in enc.get('type', ''):
-                    gorsel_url = enc.get('href')
-                    break
 
-        # Media Content kontrolü
-        if not gorsel_url and 'media_content' in entry and len(entry.media_content) > 0:
-            gorsel_url = entry.media_content[0].get('url')
+def _matches_quick_topic(haber: dict[str, Any], topic: str) -> bool:
+    """Hızlı konu/marka çipine göre başlık + özet eşleşmesi yapar."""
+    terms = QUICK_TOPICS.get(topic, ())
+    if not terms:
+        return True
+    haystack = f"{tr_lower(haber.get('Başlık', ''))} {tr_lower(haber.get('Özet', ''))}"
+    return any(term in haystack for term in terms)
 
-        # İçerikten Görsel / Metin Çıkarma
-        icerik_metni = entry.content[0].value if 'content' in entry else entry.summary if 'summary' in entry else ""
-        if not gorsel_url and icerik_metni:
-            soup = BeautifulSoup(icerik_metni, 'html.parser')
-            img_tag = soup.find('img')
-            if img_tag and img_tag.get('src'):
-                gorsel_url = img_tag['src']
 
-        # Tarih Ayrıştırma
-        tarih_objesi = datetime.min
-        tarih_metni = "Tarih Belirtilmemiş"
-        if 'published' in entry:
-            try:
-                tarih_objesi = parsedate_to_datetime(entry.published)
-                tarih_metni = tarih_objesi.strftime("%d %b %Y - %H:%M")
-            except Exception:
-                tarih_metni = str(entry.published)
+def main() -> None:
+    inject_custom_styles()
+    _ensure_db_initialized()
 
-        temiz_ozet = BeautifulSoup(icerik_metni, "html.parser").get_text(separator=" ", strip=True)
+    with st.spinner("🚀 Motorlar çalışıyor, güncel otomotiv beslemeleri taranıyor..."):
+        feed_batch = _verileri_yukle()
 
-        haber_item = {
-            "Kaynak": kaynak_adi,
-            "Başlık": entry.title,
-            "Link": entry.link,
-            "Görsel": gorsel_url,
-            "Tarih": tarih_metni,
-            "Tarih_Objesi": tarih_objesi,
-            "Özet": temiz_ozet[:300] + "..." if len(temiz_ozet) > 300 else temiz_ozet
-        }
+    tum_haberler = feed_batch.items
+    kaynaklar = sorted({h["Kaynak"] for h in tum_haberler})
+    _apply_pending_resets(kaynaklar)
 
-        if not gorsel_url:
-            resimsiz_linkler.append(entry.link)
+    favori_haberler = _sync_favoriler_state()
+    favori_sayisi = len(st.session_state["favori_linkler"])
 
-        haberler.append(haber_item)
-
-    # Eksik görselleri asenkron tamamla
-    if resimsiz_linkler:
-        tasks = [fetch_og_image(client, url) for url in resimsiz_linkler]
-        sonuclar = dict(await asyncio.gather(*tasks))
-        for h in haberler:
-            if not h["Görsel"]:
-                h["Görsel"] = sonuclar.get(h["Link"], DEFAULT_IMAGE)
-
-    return haberler
-
-async def fetch_all_sources():
-    sources = [
-        ("Motor1 TR", "https://tr.motor1.com/rss/news/all/", 25),
-        ("NTV Otomobil", "https://www.ntv.com.tr/otomobil.rss", 25),
-        ("Otopark", "https://otopark.com/feed/", 20),
-        ("LOG", "https://www.log.com.tr/kategori/otomobil/feed/", 20),
-        ("ShiftDelete", "https://shiftdelete.net/otomobil/feed", 20),
-        ("DonanımHaber", "https://www.donanimhaber.com/rss/c/otomobil", 20),
-        ("Webtekno", "https://www.webtekno.com/otomobil/rss.xml", 20)
-    ]
-    async with httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=20, max_connections=40)) as client:
-        tasks = [parse_single_feed(client, k, u, l) for k, u, l in sources]
-        results = await asyncio.gather(*tasks)
-    
-    tum_liste = []
-    for r in results:
-        tum_liste.extend(r)
-    return tum_liste
-
-@st.cache_data(ttl=600, show_spinner=False)
-def verileri_yukle():
-    return asyncio.run(fetch_all_sources())
-
-# --- GEMINI YENİ SDK ANALİZ MOTORU ---
-def gemini_ile_analiz_et(api_key: str, metin: str):
-    try:
-        client = genai.Client(api_key=api_key)
-        prompt = f"""
-Sen uzman bir otomotiv editörüsün. Aşağıdaki metni analiz et ve JSON formatında yanıt ver:
-- "ozet": En fazla 3 maddelik, emojili hap özet (Türkçe).
-- "etiketler": Haberle ilgili 3 anahtar kelime (örn: Elektrikli, SUV, Fiyat, Lansman).
-- "duygu": 'Olumlu', 'Olumsuz' veya 'Nötr'.
-
-Haber Metni:
-{metin}
-"""
-        response = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json"
-            )
+    # --- YAN MENÜ ---
+    with st.sidebar:
+        st.markdown(
+            f'<h2 style="margin-bottom:0.2rem;">{APP_ICON} {escape_html(APP_TITLE)}</h2>',
+            unsafe_allow_html=True,
         )
-        return json.loads(response.text)
-    except Exception as e:
-        return {"hata": str(e)}
 
-# --- UYGULAMA BAŞLANGICI ---
-with st.spinner("🚀 Motorlar çalışıyor, güncel otomotiv beslemeleri taranıyor..."):
-    tum_haberler = verileri_yukle()
+        sidebar_api_key = st.text_input(
+            "🔑 Gemini API Key (Opsiyonel)",
+            type="password",
+            placeholder="AIzaSy...",
+            help=(
+                "Boş bırakılırsa sırasıyla st.secrets ve "
+                "GEMINI_API_KEY ortam değişkeni kontrol edilir."
+            ),
+        )
+        api_key, key_source = resolve_gemini_api_key(sidebar_api_key)
+        if key_source == "secrets":
+            st.caption("✅ API anahtarı `st.secrets` üzerinden yüklendi.")
+        elif key_source == "env":
+            st.caption("✅ API anahtarı `GEMINI_API_KEY` ortam değişkeninden yüklendi.")
+        elif key_source == "sidebar":
+            st.caption("✅ API anahtarı manuel girişten aktif.")
 
-favori_haberler = favorileri_getir()
-favori_linkler = {f['Link'] for f in favori_haberler}
+        st.divider()
+        aranan_kelime = st.text_input(
+            "🔍 Haberlerde Ara...",
+            placeholder="Örn: TOGG, BYD, Hibrit",
+            key="search_query",
+        )
 
-# --- YAN MENÜ ---
-with st.sidebar:
-    st.title("⚙️ Cardustry v2")
-    api_key = st.text_input("🔑 Gemini API Key", type="password", placeholder="AIzaSy...")
-    
-    st.divider()
-    aranan_kelime = st.text_input("🔍 Başlıkta Ara...", placeholder="Örn: TOGG, BYD, Hibrit")
-    
-    kaynaklar = sorted(list(set(h["Kaynak"] for h in tum_haberler)))
-    secilen_kaynaklar = st.multiselect("📰 Kaynak Filtresi", kaynaklar, default=kaynaklar)
-    siralama = st.radio("⏱️ Tarihe Göre", ["En Yeni", "En Eski"], horizontal=True)
-    
-    st.divider()
-    st.caption("🏎️ Cardustry View | Yeni Nesil Otomotiv Masası")
+        if "selected_sources" not in st.session_state:
+            st.session_state["selected_sources"] = kaynaklar
+        else:
+            # Yeni/eksik kaynaklara karşı güvenli senkronizasyon
+            valid_selected = [s for s in st.session_state["selected_sources"] if s in kaynaklar]
+            if not valid_selected and kaynaklar:
+                st.session_state["selected_sources"] = kaynaklar
 
-# Filtreleme
-filtrelenmis = [
-    h for h in tum_haberler
-    if (aranan_kelime.lower() in h["Başlık"].lower() if aranan_kelime else True)
-    and h["Kaynak"] in secilen_kaynaklar
-]
+        secilen_kaynaklar = st.multiselect(
+            "📰 Kaynak Filtresi",
+            options=kaynaklar,
+            key="selected_sources",
+        )
+        siralama = st.radio(
+            "⏱️ Tarihe Göre",
+            ["En Yeni", "En Eski"],
+            horizontal=True,
+            key="sort_order",
+        )
 
-filtrelenmis.sort(
-    key=lambda x: x["Tarih_Objesi"].timestamp() if x["Tarih_Objesi"] != datetime.min else 0,
-    reverse=(siralama == "En Yeni")
-)
+        st.divider()
+        if st.button("🔄 Beslemeleri Yenile", width="stretch"):
+            _verileri_yukle.clear()
+            clear_og_image_cache()
+            st.toast("Haber beslemeleri yenileniyor...", icon="🔄")
+            st.rerun()
 
-# --- ANA EKRAN & SEKMELER ---
-st.title("🏎️ Cardustry View")
-st.caption("Yapay Zeka Destekli Otomotiv Haber ve Sektörel Analiz Merkezi")
+        render_source_health(feed_batch.statuses)
 
-tab1, tab2, tab3, tab4 = st.tabs([
-    f"📰 Haber Akışı ({len(filtrelenmis)})", 
-    f"⭐ Favorilerim ({len(favori_haberler)})", 
-    "📈 Sektör Analitiği", 
-    "▶️ YouTube Radar"
-])
+        st.divider()
+        st.markdown(
+            '<div class="cv-sidebar-brand">KD Works · Cardustry View</div>',
+            unsafe_allow_html=True,
+        )
 
-def haber_karti(h, context="feed"):
-    with st.container(border=True):
-        col_img, col_info, col_act = st.columns([2.5, 5.5, 2])
-        
-        with col_img:
-            st.image(h["Görsel"], use_container_width=True)
-            
-        with col_info:
-            st.subheader(h["Başlık"])
-            st.caption(f"🏢 **{h['Kaynak']}** | 🕒 {h['Tarih']}")
-            st.write(h["Özet"])
-            
-            with st.expander("🤖 Yapay Zeka Özeti ve Analiz"):
-                if st.button("✨ Haberi Derinlemesine Analiz Et", key=f"ai_{context}_{h['Link']}"):
-                    if not api_key:
-                        st.warning("Lütfen sol menüden Gemini API anahtarınızı girin.")
-                    else:
-                        with st.spinner("AI haberi okuyor ve analiz çıkarıyor..."):
-                            # Tam metin çıkarma denemesi
-                            indirilen = trafilatura.fetch_url(h['Link'])
-                            tam_metin = trafilatura.extract(indirilen) if indirilen else h['Özet']
-                            
-                            analiz = gemini_ile_analiz_et(api_key, tam_metin or h['Özet'])
-                            
-                            if "hata" in analiz:
-                                st.error(f"Analiz sırasında hata oluştu: {analiz['hata']}")
-                            else:
-                                st.markdown("##### 📝 Hap Özet:")
-                                for madde in analiz.get("ozet", []):
-                                    st.write(f"- {madde}")
-                                
-                                st.markdown(f"**Duygu / Ton:** `{analiz.get('duygu', 'Bilinmiyor')}`")
-                                etiketler = " ".join([f"`#{e}`" for e in analiz.get("etiketler", [])])
-                                st.markdown(f"**Etiketler:** {etiketler}")
+    # --- ANA BAŞLIK ---
+    st.markdown(
+        f"""
+        <div class="cv-hero">
+            <h1 class="cv-hero-title">{APP_ICON} Cardustry <span class="cv-hero-accent">View</span></h1>
+            <p class="cv-hero-sub">{escape_html(APP_SUBTITLE)}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-        with col_act:
-            st.link_button("🌐 Orijinal Haber", h["Link"], use_container_width=True)
-            if h["Link"] in favori_linkler:
-                if st.button("🗑️ Favoriden Çıkar", key=f"del_{context}_{h['Link']}", use_container_width=True):
-                    favori_cikar(h["Link"])
-                    st.rerun()
-            else:
-                if st.button("⭐ Favoriye Ekle", key=f"add_{context}_{h['Link']}", use_container_width=True):
-                    favori_ekle(h)
-                    st.rerun()
+    # --- ÜST HIZLI FİLTRE DEĞERLERİ (KPI öncesi tutarlı sayım için session_state'ten oku) ---
+    secili_konu = st.session_state.get("quick_topic", "Tümü") or "Tümü"
+    secili_tarih = st.session_state.get("date_range", "Tümü") or "Tümü"
 
-with tab1:
-    if not filtrelenmis:
-        st.warning("Seçilen kriterlere uygun haber bulunamadı.")
-    for h in filtrelenmis:
-        haber_karti(h, context="feed")
+    # --- FİLTRELEME VE SIRALAMA ---
+    aranan_norm = tr_lower(aranan_kelime).strip()
+    secilen_kaynak_set = set(secilen_kaynaklar)
+    now_utc = datetime.now(timezone.utc)
 
-with tab2:
-    if not favori_haberler:
-        st.info("Henüz favorilere eklenmiş bir haber yok.")
-    for h in favori_haberler:
-        haber_karti(h, context="fav")
+    filtrelenmis = [
+        h
+        for h in tum_haberler
+        if h["Kaynak"] in secilen_kaynak_set
+        and _matches_quick_topic(h, secili_konu)
+        and _matches_date_range(h.get("Tarih_Objesi"), secili_tarih, now_utc)
+        and (
+            not aranan_norm
+            or aranan_norm in tr_lower(h.get("Başlık", ""))
+            or aranan_norm in tr_lower(h.get("Özet", ""))
+        )
+    ]
+    filtrelenmis.sort(
+        key=lambda x: datetime_sort_key(x.get("Tarih_Objesi")),
+        reverse=(siralama == "En Yeni"),
+    )
 
-with tab3:
-    st.header("📈 Güncel Medya ve Sektör Analitiği")
-    col_a, col_b = st.columns(2)
-    
-    with col_a:
-        st.subheader("🏢 Kaynak Başına Düşen Haber Yoğunluğu")
-        kaynak_sayilari = collections.Counter([h["Kaynak"] for h in tum_haberler])
-        df_kaynak = pd.DataFrame(kaynak_sayilari.items(), columns=["Kaynak", "Haber Adedi"]).set_index("Kaynak")
-        st.bar_chart(df_kaynak)
-        
-    with col_b:
-        st.subheader("🔥 Gündemdeki Marka & Trendler")
-        yasakli = {"yeni", "turkiye", "icin", "kadar", "daha", "olan", "arac", "modeli", "fiyat", "otomobil", "satisa"}
-        tum_kelimeler = [
-            k.strip(".,!?:\"'") for h in tum_haberler 
-            for k in h["Başlık"].lower().split() 
-            if len(k) > 3 and k not in yasakli
-        ]
-        trendler = collections.Counter(tum_kelimeler).most_common(12)
-        df_trend = pd.DataFrame(trendler, columns=["Kelime", "Frekans"]).set_index("Kelime")
-        st.bar_chart(df_trend)
+    # --- ÜST KPI ŞERİDİ ---
+    active_source_count = sum(1 for s in feed_batch.statuses if s.ok)
+    fetched_str = feed_batch.fetched_at.strftime("%H:%M UTC")
+    render_kpi_strip(
+        total_news=len(tum_haberler),
+        filtered_news=len(filtrelenmis),
+        active_sources=active_source_count,
+        total_sources=len(feed_batch.statuses) or len(kaynaklar),
+        favorites_count=favori_sayisi,
+        last_updated_str=fetched_str,
+    )
 
-with tab4:
-    st.header("▶️ Otomotiv YouTube Radarı")
-    kanallar = {
-        "Otomobil Günlüklerim": "UCozWuDDaYMaMUkIy5-NWGwQ",
-        "Motor1 Türkiye": "UCIqHQIw_T5YP5EKxKfUQ8pQ",
-        "Doğan Kabak": "UCrVNGRw7QCtmAWtg2t7hrjg",
-        "Otopark.com": "UCGoi3UGQQUd5sEndnoDmC6Q",
-        "Renault Türkiye": "UCfzRCFSR9_UolZ7MSC-u3NQ",
-        "Toyota Türkiye": "UC9HpRpGOMDYH6CRi6mZWWyA"
+    # --- LAZY NAVİGASYON ---
+    nav_options = ["feed", "fav", "analytics"]
+    nav_labels = {
+        "feed": f"📰 Haber Akışı ({len(filtrelenmis)})",
+        "fav": f"⭐ Favorilerim ({favori_sayisi})",
+        "analytics": "📈 Sektör Analitiği",
     }
-    secilen = st.selectbox("İzlemek İstediğiniz Kanal:", list(kanallar.keys()))
-    yt_feed = feedparser.parse(f"https://www.youtube.com/feeds/videos.xml?channel_id={kanallar[secilen]}")
-    
-    if yt_feed.entries:
-        cols = st.columns(3)
-        for i, entry in enumerate(yt_feed.entries[:6]):
-            with cols[i % 3]:
-                st.video(entry.link)
-                st.caption(entry.title)
-    else:
-        st.info("Bu kanala ait son video beslemesi çekilemedi.")
+
+    if "active_nav" not in st.session_state:
+        st.session_state["active_nav"] = "feed"
+
+    aktif_sekme = st.segmented_control(
+        "Görünüm",
+        options=nav_options,
+        format_func=lambda k: nav_labels[k],
+        key="active_nav",
+        label_visibility="collapsed",
+        width="stretch",
+    )
+    if aktif_sekme is None:
+        aktif_sekme = "feed"
+
+    # --- AKTİF GÖRÜNÜM ---
+    if aktif_sekme == "feed":
+        # Hızlı konu/marka çipleri + tarih aralığı + görünüm geçişi
+        if "quick_topic" not in st.session_state:
+            st.session_state["quick_topic"] = "Tümü"
+        if "view_mode" not in st.session_state:
+            st.session_state["view_mode"] = "list"
+
+        col_pills, col_date, col_view = st.columns([5.5, 2.2, 2.3], vertical_alignment="center")
+        with col_pills:
+            selected_pill = st.pills(
+                "Hızlı Konular",
+                options=list(QUICK_TOPICS.keys()),
+                key="quick_topic",
+                label_visibility="collapsed",
+            )
+            if selected_pill is None:
+                selected_pill = "Tümü"
+        with col_date:
+            selected_date = st.selectbox(
+                "Tarih Aralığı",
+                options=list(DATE_RANGE_OPTIONS),
+                key="date_range",
+                label_visibility="collapsed",
+            )
+        with col_view:
+            view_mode = st.segmented_control(
+                "Yerleşim",
+                options=["list", "grid"],
+                format_func=lambda m: "☰ Liste" if m == "list" else "▦ Grid",
+                key="view_mode",
+                label_visibility="collapsed",
+                width="stretch",
+            )
+            if view_mode is None:
+                view_mode = "list"
+
+        # Hızlı çip veya tarih aralığı bu turda değiştiyse filtreyi güncel değerle uygula
+        if selected_pill != secili_konu or selected_date != secili_tarih:
+            filtrelenmis = [
+                h
+                for h in tum_haberler
+                if h["Kaynak"] in secilen_kaynak_set
+                and _matches_quick_topic(h, selected_pill)
+                and _matches_date_range(h.get("Tarih_Objesi"), selected_date, now_utc)
+                and (
+                    not aranan_norm
+                    or aranan_norm in tr_lower(h.get("Başlık", ""))
+                    or aranan_norm in tr_lower(h.get("Özet", ""))
+                )
+            ]
+            filtrelenmis.sort(
+                key=lambda x: datetime_sort_key(x.get("Tarih_Objesi")),
+                reverse=(siralama == "En Yeni"),
+            )
+
+        if not filtrelenmis:
+            if render_empty_state(
+                icon="🔍",
+                title="Eşleşen haber bulunamadı",
+                description=(
+                    "Seçtiğiniz arama kelimesi, konu etiketi veya tarih aralığı için "
+                    "güncel haber kaydı yok. Filtreleri sıfırlayarak tüm akışı görebilirsiniz."
+                ),
+                action_label="🔄 Filtreleri Sıfırla",
+                action_key="reset_filters_btn",
+            ):
+                st.session_state["pending_filter_reset"] = True
+                st.rerun()
+        else:
+            filter_sig = (
+                aranan_norm,
+                tuple(sorted(secilen_kaynaklar)),
+                siralama,
+                selected_pill,
+                selected_date,
+            )
+            page_items, current_page, total_pages = paginate_items(
+                filtrelenmis,
+                page_size=DEFAULT_PAGE_SIZE,
+                filter_signature=filter_sig,
+                state_prefix="feed",
+            )
+
+            render_pagination_controls(
+                current_page=current_page,
+                total_pages=total_pages,
+                total_items=len(filtrelenmis),
+                page_size=DEFAULT_PAGE_SIZE,
+                state_prefix="feed",
+                position="top",
+            )
+
+            page_offset = (current_page - 1) * DEFAULT_PAGE_SIZE
+            if view_mode == "grid":
+                for row_start in range(0, len(page_items), 2):
+                    cols = st.columns(2, gap="medium")
+                    for col_idx, haber in enumerate(page_items[row_start : row_start + 2]):
+                        with cols[col_idx]:
+                            haber_karti(
+                                haber,
+                                api_key=api_key,
+                                context="feed",
+                                index=page_offset + row_start + col_idx,
+                                view_mode="grid",
+                            )
+            else:
+                for idx, haber in enumerate(page_items):
+                    haber_karti(
+                        haber,
+                        api_key=api_key,
+                        context="feed",
+                        index=page_offset + idx,
+                        view_mode="list",
+                    )
+
+            if total_pages > 1:
+                render_pagination_controls(
+                    current_page=current_page,
+                    total_pages=total_pages,
+                    total_items=len(filtrelenmis),
+                    page_size=DEFAULT_PAGE_SIZE,
+                    state_prefix="feed",
+                    position="bottom",
+                )
+
+    elif aktif_sekme == "fav":
+        if not favori_haberler:
+            if render_empty_state(
+                icon="⭐",
+                title="Henüz favori haberiniz yok",
+                description=(
+                    "Haber akışında beğendiğiniz içerikleri 'Favori' butonuyla "
+                    "kalıcı arşivinize ekleyebilirsiniz."
+                ),
+                action_label="📰 Haber Akışına Dön",
+                action_key="go_to_feed_btn",
+            ):
+                st.session_state["pending_nav"] = "feed"
+                st.rerun()
+        else:
+            fav_items, fav_page, fav_total_pages = paginate_items(
+                favori_haberler,
+                page_size=DEFAULT_PAGE_SIZE,
+                filter_signature=(len(favori_haberler),),
+                state_prefix="fav",
+            )
+            page_offset = (fav_page - 1) * DEFAULT_PAGE_SIZE
+            for idx, haber in enumerate(fav_items):
+                haber_karti(
+                    haber,
+                    api_key=api_key,
+                    context="fav",
+                    index=page_offset + idx,
+                    view_mode="list",
+                )
+            if fav_total_pages > 1:
+                render_pagination_controls(
+                    current_page=fav_page,
+                    total_pages=fav_total_pages,
+                    total_items=len(favori_haberler),
+                    page_size=DEFAULT_PAGE_SIZE,
+                    state_prefix="fav",
+                    position="bottom",
+                )
+
+    elif aktif_sekme == "analytics":
+        st.subheader("📈 Güncel Medya ve Sektör Analitiği")
+        col_a, col_b = st.columns(2, gap="large")
+
+        with col_a:
+            st.markdown("##### 🏢 Kaynak Başına Haber Yoğunluğu")
+            df_kaynak = build_source_counts_df(tum_haberler)
+            if not df_kaynak.empty:
+                st.bar_chart(df_kaynak, horizontal=True, color="#E11D48")
+            else:
+                st.info("Grafik için yeterli kaynak verisi yok.")
+
+        with col_b:
+            st.markdown("##### 🏷️ Gündemdeki Marka Radarı")
+            df_brand = build_brand_radar_df(tum_haberler, top_n=10)
+            if not df_brand.empty:
+                st.bar_chart(df_brand, horizontal=True, color="#D4A373")
+            else:
+                st.info("Marka analizi için yeterli eşleşme bulunamadı.")
+
+        st.divider()
+        st.markdown("##### 🔥 En Çok Geçen Trend Kelimeler (Türkçe Stopword Temizlenmiş)")
+        df_trend = build_trending_words_df(tum_haberler, top_n=14)
+        if not df_trend.empty:
+            st.bar_chart(df_trend, color="#E11D48")
+        else:
+            st.info("Trend analizi için yeterli veri yok.")
+
+    render_brand_footer()
+
+
+if __name__ == "__main__":
+    main()
