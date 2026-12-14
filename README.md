@@ -34,7 +34,7 @@ Cardustry-View/
     ├── ai_service.py        # Gemini API anahtar çözümleyici ve analiz servisi
     ├── analytics.py         # Sektör analitiği ve marka radarı hesaplamaları
     └── ui/
-        ├── styles.py        # KD Works koyu/açık tema uyumlu CSS katmanı
+        ├── styles.py        # Koyu/açık tema uyumlu CSS katmanı
         └── components.py    # Yeniden kullanılabilir kart, okuma modu ve KPI bileşenleri
 ```
 
