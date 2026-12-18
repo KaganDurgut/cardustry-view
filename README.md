@@ -57,5 +57,3 @@ Uygulama API anahtarı olmadan da sorunsuz açılır. Yapay zeka özet özelliğ
 
 ## 👨‍💻 Geliştirici
 **Kağan** | *Yönetim Bilişim Sistemleri (MIS) Öğrencisi*
-
-*"Veri olmayan kontrol paneli, benzini olmayan Ferrari'ye benzer."*
