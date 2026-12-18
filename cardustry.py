@@ -152,7 +152,7 @@ def main() -> None:
         st.divider()
         aranan_kelime = st.text_input(
             "🔍 Haberlerde Ara...",
-            placeholder="Örn: TOGG, BYD, Hibrit",
+            placeholder="Örn: TOGG, Renault, Hibrit",
             key="search_query",
         )
 
